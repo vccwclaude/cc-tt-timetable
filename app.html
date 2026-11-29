@@ -854,11 +854,11 @@ function CCCalendar() {
                     transition:isToday ? "none" : "all 0.2s ease", overflow:"hidden",
                     border: isToday ? "2px solid #E74C3C" : dropTarget===key ? "2px dashed #0984E3" : isInDragRange ? "2px solid #0984E3" : isSel ? "2px solid #0984E3" : "2px solid transparent",
                     background: isInDragRange ? "#DFF1FF" : isPast ? "#F0F0F0" : isToday ? "#BBDEFB" : dropTarget===key ? "#E3F2FD" : ph ? "#E8F5E9" : holiday ? "linear-gradient(135deg, #FFF8E1, #FFF3D6)" : isWknd ? "#FAFAFA" : "#fff",
-                    position:"relative", opacity: isPast ? 0.5 : 1, userSelect:"none",
+                    position:"relative", userSelect:"none",
                   }}>
                   {clash && !isPast && <div style={{ position:"absolute", top:3, right:5, fontSize:10, color:"#E74C3C", fontWeight:800 }}>⭐</div>}
-                  <div style={{ fontSize:14, fontWeight:700, color: isPast ? "#B0B0B0" : isWknd ? "#E17055" : "#2D3436", textAlign:"center", marginBottom:4 }}>{date.getDate()}</div>
-                  {ph && <div style={{ fontSize:8, fontWeight:700, color: isPast?"#B0B0B0":"#2E7D32", textAlign:"center", letterSpacing:0.5, marginBottom:2 }}>PH</div>}
+                  <div style={{ fontSize:14, fontWeight:700, color: isPast ? "#636E72" : isWknd ? "#E17055" : "#2D3436", textAlign:"center", marginBottom:4 }}>{date.getDate()}</div>
+                  {ph && <div style={{ fontSize:8, fontWeight:700, color: isPast?"#636E72":"#2E7D32", textAlign:"center", letterSpacing:0.5, marginBottom:2 }}>PH</div>}
                   <div style={{ display:"flex", flexDirection:"column", gap:4, minWidth:0, width:"100%", marginTop:week.lanes ? week.lanes * 26 + 14 : 0 }}>
                     {evs.map((ev, i) => week.hidden.has(key + ":" + i) ? null : (
                       <div key={i}
@@ -871,7 +871,7 @@ function CCCalendar() {
                         onDragEnd={handleDragEnd}
                         onDoubleClick={e => { e.stopPropagation(); openEditEvent(key, i); }}
                         style={{
-                          fontSize:9, fontWeight:700, background: isPast ? "#CCCCCC" : ev.color, color: isPast ? "#999" : "#fff",
+                          fontSize:9, fontWeight:700, background: isPast ? "#DEDEDE" : ev.color, color: isPast ? "#424242" : "#fff",
                           borderRadius:4, padding:"3px 4px", textAlign:"center", lineHeight:1.2,
                           textShadow: isPast ? "none" : "0 1px 2px rgba(0,0,0,0.15)",
                           cursor: isPast || ev.rangeId ? "pointer" : "grab",
@@ -890,6 +890,7 @@ function CCCalendar() {
             {week.segments.length > 0 && <div style={{ position:"absolute", top:40, left:5, right:5, display:"grid", gridTemplateColumns:"repeat(7, minmax(0, 1fr))", gridAutoRows:22, gap:4, pointerEvents:"none" }}>
               {week.segments.map((segment, index) => {
                 const first = segment.members[0], last = segment.members[segment.members.length - 1];
+                const isPast = last.dateKey < getKey(new Date());
                 const selected = segment.members.some(member => selectedEvent?.dateKey === member.dateKey && selectedEvent.evIdx === member.evIdx);
                 const caption = segment.event.label + " · " + first.dateKey + " to " + last.dateKey;
                 const select = () => { setSelectedEvent(first); setSelectedDate(new Date(first.dateKey + "T12:00:00")); };
@@ -897,7 +898,7 @@ function CCCalendar() {
                 return <button key={index} className="multi-day-event" title={caption} aria-label={caption} aria-pressed={selected}
                   onPointerDown={e => e.stopPropagation()} onClick={select} onDoubleClick={edit}
                   onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); select(); edit(); } }}
-                  style={{ gridColumn:(segment.start + 1) + " / " + (segment.end + 2), gridRow:segment.lane + 1, pointerEvents:"auto", border:0, borderRadius:5, padding:"3px 6px", minWidth:0, overflow:"hidden", whiteSpace:"nowrap", textOverflow:"ellipsis", background:segment.event.color, color:"#fff", fontFamily:"inherit", fontSize:10, fontWeight:800, cursor:"pointer", outline:selected ? "2px solid #2D3436" : "none" }}>
+                  style={{ gridColumn:(segment.start + 1) + " / " + (segment.end + 2), gridRow:segment.lane + 1, pointerEvents:"auto", border:0, borderRadius:5, padding:"3px 6px", minWidth:0, overflow:"hidden", whiteSpace:"nowrap", textOverflow:"ellipsis", background:isPast ? "#DEDEDE" : segment.event.color, color:isPast ? "#424242" : "#fff", fontFamily:"inherit", fontSize:10, fontWeight:800, cursor:"pointer", outline:selected ? "2px solid #2D3436" : "none" }}>
                   {segment.visible[0].dateKey !== first.dateKey ? "‹ " : ""}{segment.event.label}{segment.event.time ? " · " + segment.event.time : ""}{segment.visible[segment.visible.length - 1].dateKey !== last.dateKey ? " ›" : ""}
                 </button>;
               })}
