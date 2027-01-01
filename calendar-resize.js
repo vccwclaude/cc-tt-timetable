@@ -24,7 +24,7 @@ function resizeEventDates(events, members, edge, targetKey, getDateKeysBetween) 
     id = "range-" + first.dateKey + "-" + first.evIdx;
     while (used.has(id)) id += "-1";
   }
-  const resize = ({rangeId, rangeStart, rangeEnd, ...item}) => start === end ? item :
+  const resize = ({rangeId, rangeStart, rangeEnd, seriesId, ...item}) => start === end ? item :
     {...item, rangeId:id, rangeStart:start, rangeEnd:end};
   const updated = {...events};
   for (const {dateKey, evIdx} of members) {

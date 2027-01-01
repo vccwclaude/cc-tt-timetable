@@ -90,7 +90,8 @@
 </head>
 <body>
 <div id="root"></div>
-<script src="calendar-resize.js?v=1"></script>
+<script src="calendar-resize.js?v=2"></script>
+<script src="calendar-series.js?v=1"></script>
 <script type="text/babel">
 const { useState, useEffect, useRef } = React;
 
@@ -209,6 +210,16 @@ function weekdayRange(days, weekday) {
   const keys = days.filter(date => date && date.getDay() === weekday).map(getKey);
   return { start:keys[0], end:keys[keys.length - 1], weekly:true };
 }
+function rangeDateKeys(range) {
+  if (!range) return [];
+  return range.keys || getDateKeysBetween(range.start, range.end, range.weekly ? 7 : 1);
+}
+function addOnDates(events, keys, event, asSeries) {
+  const updated = { ...events };
+  const series = asSeries && keys.length > 1 ? { seriesId:"series-" + Date.now() } : {};
+  for (const key of keys) updated[key] = [...(events[key] || []), { ...event, ...series }];
+  return updated;
+}
 function extendSelection(range, end) {
   const sameColumn = !range.crossedColumn && new Date(range.start+"T12:00:00").getDay() === new Date(end+"T12:00:00").getDay();
   return { start:range.start, end, crossedColumn:!sameColumn, weekly:sameColumn && range.start !== end };
@@ -261,6 +272,7 @@ const COLOR_OPTIONS = [
   { name: "Pink", hex: "#E91E63" }, { name: "Brown", hex: "#8D6E63" },
 ];
 const DAY_OPTIONS = ["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"];
+const displayDate = key => new Date(key + "T12:00:00").toLocaleDateString("en-GB", {weekday:"short", day:"numeric", month:"short", year:"numeric"});
 
 const PHOTO_RAIL_ITEMS = [
   { src:"photos/web/fukuoka-shrine.webp", alt:"CC exploring a shrine in Fukuoka", caption:"Fukuoka adventures" },
@@ -275,10 +287,10 @@ const labelStyle = { fontSize:12, fontWeight:700, color:"#636E72", marginBottom:
 
 function Modal({ title, onClose, children }) {
   return React.createElement("div", { style: { position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.4)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:1000,padding:16 }, onClick: onClose },
-    React.createElement("div", { style: { background:"#fff",borderRadius:20,padding:"24px 28px",maxWidth:480,width:"100%",boxShadow:"0 20px 60px rgba(0,0,0,0.15)",maxHeight:"85vh",overflowY:"auto" }, onClick: e => e.stopPropagation() },
+    React.createElement("div", { role:"dialog", "aria-modal":true, "aria-label":title, style: { background:"#fff",borderRadius:20,padding:"24px 28px",maxWidth:480,width:"100%",boxShadow:"0 20px 60px rgba(0,0,0,0.15)",maxHeight:"85vh",overflowY:"auto" }, onClick: e => e.stopPropagation() },
       React.createElement("div", { style: { display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:20 } },
         React.createElement("h3", { style: { margin:0,fontSize:18,fontWeight:800,color:"#2D3436",fontFamily:"'Nunito',sans-serif" } }, title),
-        React.createElement("button", { onClick: onClose, style: { ...btnBase, background:"#F0F0F0", padding:"6px 12px", fontSize:16 } }, "✕")
+        React.createElement("button", { "aria-label":"Close", onClick: onClose, style: { ...btnBase, background:"#F0F0F0", padding:"6px 12px", fontSize:16 } }, "✕")
       ),
       children
     )
@@ -291,6 +303,7 @@ function buildCalendarWeeks(days, events) {
   Object.keys(events).sort().forEach(date => {
     const current = new Map();
     (events[date] || []).forEach((event, evIdx) => {
+      if (event.seriesId) return; // Recurrences are separate appointments, even on adjacent dates.
       const signature = JSON.stringify([event.label, event.time || "", event.color, event.rangeId || ""]);
       const candidates = previous.get(signature) || [];
       let run = candidates.shift();
@@ -397,7 +410,7 @@ function LatestUpdates({ events }) {
 }
 
 function stampEventUpdates(previous, next, now = Date.now()) {
-  const signature = ({ label, time, color, rangeId, rangeStart, rangeEnd }) => JSON.stringify([label, time || "", color, rangeId || "", rangeStart, rangeEnd]);
+  const signature = ({ label, time, color, rangeId, rangeStart, rangeEnd, seriesId }) => JSON.stringify([label, time || "", color, rangeId || "", rangeStart, rangeEnd, seriesId]);
   return Object.fromEntries(Object.entries(next).map(([date, items]) => {
     const remaining = [...(previous[date] || [])];
     return [date, items.map(event => {
@@ -406,6 +419,14 @@ function stampEventUpdates(previous, next, now = Date.now()) {
       return { ...event, updatedAt: now };
     })];
   }));
+}
+
+// Firebase can return object properties in a different order. Array order still matters.
+function sameCalendar(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(key => Object.hasOwn(b, key) && sameCalendar(a[key], b[key]));
 }
 
 function parseTextToEvents(text, today = new Date()) {
@@ -597,10 +618,14 @@ function CCCalendar() {
   const [showRecurring, setShowRecurring] = useState(false);
   const [showLabels, setShowLabels] = useState(false);
   const [showPaste, setShowPaste] = useState(false);
-  const [hasUnsaved, setHasUnsaved] = useState(false);
+  const [savedEvents, setSavedEvents] = useState(INITIAL_EVENTS);
+  const hasUnsaved = React.useMemo(() => !sameCalendar(events, savedEvents), [events, savedEvents]);
+  const undoStack = useRef([]);
+  const pendingSave = useRef(null);
   const [saveStatus, setSaveStatus] = useState("");
   const [loadStatus, setLoadStatus] = useState("loading");
   const [selectedEvent, setSelectedEvent] = useState(null);
+  const [seriesChoice, setSeriesChoice] = useState(null);
   const [copiedEvent, setCopiedEvent] = useState(null);
   const [shortcutMessage, setShortcutMessage] = useState("");
   const [dragInfo, setDragInfo] = useState(null);
@@ -635,8 +660,17 @@ function CCCalendar() {
     const ref = db.ref("events");
     ref.on("value", (snapshot) => {
       const data = snapshot.val();
-      if (data) setEvents(data); else ref.set(INITIAL_EVENTS);
-      setLoadStatus("loaded"); setHasUnsaved(false);
+      // A local write is echoed before its promise resolves. Keep undo history and
+      // any edits made during that save. Also retain edits on a failed write's rollback.
+      const pending = pendingSave.current;
+      if (pending && (sameCalendar(data || {}, pending.events) || sameCalendar(data || {}, pending.before))) return;
+      if (!data) { ref.set(INITIAL_EVENTS); return; }
+      pendingSave.current = null;
+      undoStack.current = [];
+      setEvents(data); setSavedEvents(data);
+      setSelectedEvent(null); setSeriesChoice(null); setEditInfo(null);
+      setDragInfo(null); setResizeDrag(null); setDropTarget(null);
+      setLoadStatus("loaded"); setSaveStatus(""); setShortcutMessage("");
     }, () => setLoadStatus("error"));
     return () => ref.off();
   }, []);
@@ -659,21 +693,42 @@ function CCCalendar() {
     };
   }, [rangeDrag]);
 
-  const updateEvents = (ne) => { setEvents(stampEventUpdates(events, ne)); setHasUnsaved(true); setSaveStatus(""); };
+  const updateEvents = next => {
+    const updated = stampEventUpdates(events, next);
+    if (sameCalendar(events, updated)) return;
+    // All event edits are immutable. One snapshot covers a complete batch action.
+    undoStack.current.push(events);
+    if (undoStack.current.length > 30) undoStack.current.shift();
+    setEvents(updated); setSelectedEvent(null); setShortcutMessage("");
+    if (!pendingSave.current) setSaveStatus("");
+  };
   const saveChanges = () => {
+    if (pendingSave.current) return;
+    const pending = { events, before:savedEvents };
+    pendingSave.current = pending;
     setSaveStatus("saving");
     db.ref("events").set(events)
-      .then(() => { setHasUnsaved(false); setSaveStatus("saved"); setTimeout(() => setSaveStatus(""), 2500); })
-      .catch(() => { setSaveStatus("error"); setTimeout(() => setSaveStatus(""), 3000); });
+      .then(() => {
+        if (pendingSave.current !== pending) return;
+        pendingSave.current = null;
+        setSavedEvents(events); setSaveStatus("saved");
+        setTimeout(() => setSaveStatus(s => s === "saved" ? "" : s), 2500);
+      })
+      .catch(() => {
+        if (pendingSave.current !== pending) return;
+        pendingSave.current = null;
+        setSaveStatus("error"); setTimeout(() => setSaveStatus(s => s === "error" ? "" : s), 3000);
+      });
   };
 
   const current = MONTHS[activeMonth];
   const days = getCalendarDays(current.year, current.month);
   const calendarWeeks = buildCalendarWeeks(days, events);
+  const modalOpen = !!(showAddEvent || showRecurring || showLabels || showPaste || editInfo || seriesChoice);
   const selectedKey = selectedDate ? getKey(selectedDate) : null;
   const activeRange = resizeDrag?.preview || rangeDrag || selectedRange;
-  const highlightedDates = activeRange ? getDateKeysBetween(activeRange.start, activeRange.end, activeRange.weekly ? 7 : 1) : [];
-  const weeklyDates = selectedRange?.weekly ? highlightedDates : null;
+  const highlightedDates = rangeDateKeys(activeRange);
+  const individualDates = selectedRange?.weekly || selectedRange?.keys ? rangeDateKeys(selectedRange) : null;
   const selectWeekday = range => {
     setSelectedDate(null);
     setSelectedEvent(null);
@@ -681,6 +736,7 @@ function CCCalendar() {
   };
 
   useEffect(() => {
+    if (modalOpen || dragInfo || rangeDrag || resizeDrag) return;
     const isTyping = target => ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable;
     const copySelected = e => {
       if (isTyping(e.target) || !selectedEvent) return;
@@ -688,46 +744,63 @@ function CCCalendar() {
       if (!event) return;
       e.preventDefault();
       e.clipboardData?.setData("text/plain", event.label);
-      const { rangeId, rangeStart, rangeEnd, ...copy } = event;
+      const { rangeId, rangeStart, rangeEnd, seriesId, updatedAt, ...copy } = event;
       setCopiedEvent(copy);
-      setShortcutMessage(`Copied "${event.label}". Select a date and press Ctrl+V.`);
+      setShortcutMessage(`Copied "${event.label}". Ctrl+click dates, then press Ctrl+V.`);
     };
     const pasteCopied = e => {
       if (isTyping(e.target) || !copiedEvent) return;
       e.preventDefault();
-      if (!selectedKey) { setShortcutMessage("Select a destination date, then press Ctrl+V."); return; }
-      const updated = { ...events };
-      const pastedIndex = (updated[selectedKey] || []).length;
-      updated[selectedKey] = [...(updated[selectedKey] || []), { ...copiedEvent }];
+      const keys = selectedKey ? [selectedKey] : rangeDateKeys(selectedRange);
+      if (!keys.length) { setShortcutMessage("Select one or more dates, then press Ctrl+V."); return; }
+      const updated = addOnDates(events, keys, copiedEvent, true);
       updateEvents(updated);
-      setSelectedEvent({ dateKey:selectedKey, evIdx:pastedIndex });
-      setShortcutMessage(`Pasted "${copiedEvent.label}" to ${selectedKey}.`);
+      if (keys.length === 1) setSelectedEvent({ dateKey:keys[0], evIdx:updated[keys[0]].length - 1 });
+      const destination = keys.length === 1 ? keys[0] : keys.length + " dates";
+      setShortcutMessage(`Pasted "${copiedEvent.label}" to ${destination}.`);
+    };
+    const undoLast = e => {
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== "z" ||
+          e.defaultPrevented || e.isComposing || isTyping(e.target)) return;
+      e.preventDefault();
+      if (e.repeat) return;
+      const previous = undoStack.current.pop();
+      if (!previous) { setShortcutMessage("Nothing to undo."); return; }
+      setEvents(previous);
+      setSelectedEvent(null);
+      if (!pendingSave.current) setSaveStatus("");
+      setShortcutMessage("Last calendar change undone.");
     };
     window.addEventListener("copy", copySelected);
     window.addEventListener("paste", pasteCopied);
-    return () => { window.removeEventListener("copy", copySelected); window.removeEventListener("paste", pasteCopied); };
-  }, [selectedEvent, copiedEvent, selectedKey, events]);
+    window.addEventListener("keydown", undoLast);
+    return () => {
+      window.removeEventListener("copy", copySelected);
+      window.removeEventListener("paste", pasteCopied);
+      window.removeEventListener("keydown", undoLast);
+    };
+  }, [selectedEvent, copiedEvent, selectedKey, selectedRange, events, modalOpen, dragInfo, rangeDrag, resizeDrag]);
 
   const addEvent = () => {
     if (!newLabel || !newDate) return;
-    const updated = { ...events };
-    const dateKeys = weeklyDates || getDateKeysBetween(newDate, newEndDate || newDate);
-    const rangeId = !weeklyDates && dateKeys.length > 1 ? "range-"+Date.now() : null;
+    const dateKeys = individualDates || getDateKeysBetween(newDate, newEndDate || newDate);
+    const rangeId = !individualDates && dateKeys.length > 1 ? "range-"+Date.now() : null;
     const event = { label:newLabel, time:newTime, color:newColor, ...(rangeId ? { rangeId, rangeStart:dateKeys[0], rangeEnd:dateKeys[dateKeys.length-1] } : {}) };
-    dateKeys.forEach(key => { updated[key] = [...(updated[key] || []), event]; });
-    updateEvents(updated);
+    updateEvents(addOnDates(events, dateKeys, event, !!individualDates));
     setNewLabel(""); setNewDate(""); setNewEndDate(""); setNewTime(""); setNewColor("#2196F3"); setShowAddEvent(false); setSelectedRange(null);
   };
   const addRecurring = () => {
     if (!recLabel) return;
     const dayIdx = DAY_OPTIONS.indexOf(recDay);
     const jsDayIdx = dayIdx === 6 ? 0 : dayIdx + 1;
-    const updated = { ...events };
+    const keys = [];
     const start = new Date(recFrom+"T00:00:00"); const end = new Date(recTo+"T00:00:00");
     for (let d = new Date(start); d <= end; d.setDate(d.getDate()+1)) {
-      if (d.getDay() === jsDayIdx) { const key = getKey(d); if (!updated[key]) updated[key] = []; updated[key] = [...updated[key], { label: recLabel, time: recTime, color: recColor }]; }
+      if (d.getDay() === jsDayIdx) keys.push(getKey(d));
     }
-    updateEvents(updated); setRecLabel(""); setRecTime(""); setRecColor("#4CAF50"); setShowRecurring(false);
+    if (!keys.length) return;
+    updateEvents(addOnDates(events, keys, { label:recLabel, time:recTime, color:recColor }, true));
+    setRecLabel(""); setRecTime(""); setRecColor("#4CAF50"); setShowRecurring(false);
   };
 
   const allLabels = {};
@@ -736,22 +809,28 @@ function CCCalendar() {
     const updated = {}; Object.entries(events).forEach(([k, v]) => { updated[k] = v.map(ev => ev.label === label ? { ...ev, color: newHex } : ev); }); updateEvents(updated);
   };
 
-  const handleDragStart = (e, dateKey, evIdx) => { setDragInfo({ dateKey, evIdx }); e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", ""); };
+  const isEventSelected = (dateKey, evIdx) => (selectedEvent?.dateKey === dateKey && selectedEvent.evIdx === evIdx) ||
+    !!selectedEvent?.members?.some(m => m.dateKey === dateKey && m.evIdx === evIdx);
+  const handleDragStart = (e, dateKey, evIdx) => {
+    const members = isEventSelected(dateKey, evIdx) && selectedEvent.members || [{dateKey, evIdx}];
+    setDragInfo({ dateKey, evIdx, members });
+    e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", "");
+  };
   const handleDragOver = (e, dateKey) => { e.preventDefault(); e.dataTransfer.dropEffect = "move"; setDropTarget(dateKey); };
   const handleDragLeave = () => { setDropTarget(null); };
   const handleDrop = (e, targetKey) => {
     e.preventDefault(); setDropTarget(null);
     if (!dragInfo || dragInfo.dateKey === targetKey) { setDragInfo(null); return; }
-    const updated = { ...events }; const srcList = [...(updated[dragInfo.dateKey] || [])]; const movedEvent = srcList[dragInfo.evIdx];
-    if (!movedEvent) { setDragInfo(null); return; }
-    srcList.splice(dragInfo.evIdx, 1);
-    if (srcList.length === 0) delete updated[dragInfo.dateKey]; else updated[dragInfo.dateKey] = srcList;
-    if (!updated[targetKey]) updated[targetKey] = []; updated[targetKey] = [...updated[targetKey], movedEvent];
-    updateEvents(updated); setDragInfo(null);
+    const updated = moveCalendarEvents(events, dragInfo.members, dragInfo.dateKey, targetKey, "2026-08-01", "2027-08-31");
+    setDragInfo(null);
+    if (updated === events) { setShortcutMessage("Move cancelled. All dates must fit in the timetable."); return; }
+    setSelectedDate(null); setSelectedRange(null);
+    updateEvents(updated);
   };
   const handleDragEnd = () => { setDragInfo(null); setDropTarget(null); };
   const resizeEdge = (members, edge) => {
     const first = members[0].dateKey, last = members[members.length - 1].dateKey;
+    if (selectedEvent?.members && isEventSelected(first, members[0].evIdx)) return null;
     const preview = key => {
       if (!key || (edge === "start" ? key > last : key < first)) return null;
       return edge === "start" ? { start:key, end:last } : { start:first, end:key };
@@ -785,8 +864,9 @@ function CCCalendar() {
   };
   const handleRangeStart = (e, dateKey) => {
     if (e.button !== 0 || !e.isPrimary) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
     rangeDragged.current = false;
+    if (e.ctrlKey || e.metaKey) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
     setSelectedRange(null); setSelectedEvent(null);
     setRangeDrag({ start:dateKey, end:dateKey });
   };
@@ -797,22 +877,90 @@ function CCCalendar() {
     rangeDragged.current = true;
     setRangeDrag(extendSelection(rangeDrag, dateKey));
   };
+  const handleDateClick = (e, date) => {
+    if (rangeDragged.current) { rangeDragged.current = false; return; }
+    const key = getKey(date);
+    setSelectedEvent(null);
+    if (!e.ctrlKey && !e.metaKey) {
+      setSelectedRange(null);
+      setSelectedDate(selectedKey === key ? null : date);
+      return;
+    }
+    // A highlighted event is a copy source, not an extra destination.
+    const picked = new Set(rangeDateKeys(selectedRange));
+    if (selectedKey && !selectedEvent) picked.add(selectedKey);
+    if (!picked.delete(key)) picked.add(key);
+    const keys = [...picked].sort();
+    setSelectedDate(keys.length === 1 ? new Date(keys[0] + "T12:00:00") : null);
+    setSelectedRange(keys.length > 1 ? { start:keys[0], end:keys[keys.length - 1], keys } : null);
+  };
 
-  const openEditEvent = (dateKey, evIdx) => { const ev = events[dateKey]?.[evIdx]; if (!ev) return; setEditInfo({ dateKey, evIdx }); setEditLabel(ev.label); setEditTime(ev.time || ""); setEditColor(ev.color); };
+  const openEditEvent = (dateKey, evIdx, selection = {}) => {
+    const ev = events[dateKey]?.[evIdx];
+    if (!ev) return;
+    setEditInfo({ ...selection, dateKey, evIdx });
+    setEditLabel(ev.label); setEditTime(ev.time || ""); setEditColor(ev.color);
+  };
+  // Give a double-click time to request editing before showing the scope dialog.
+  useEffect(() => {
+    if (!seriesChoice) return;
+    const cancel = () => setSeriesChoice(null);
+    const escape = e => { if (e.key === "Escape") cancel(); };
+    window.addEventListener("keydown", escape);
+    let timer;
+    if (seriesChoice.pending) {
+      window.addEventListener("pointerdown", cancel, true);
+      timer = setTimeout(() => setSeriesChoice({ ...seriesChoice, pending:false }), 250);
+    }
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("pointerdown", cancel, true);
+      window.removeEventListener("keydown", escape);
+    };
+  }, [seriesChoice]);
+  const selectEvent = (dateKey, evIdx, edit = false, pending = false) => {
+    if (isEventSelected(dateKey, evIdx) && selectedEvent.scope) {
+      if (edit) openEditEvent(dateKey, evIdx, selectedEvent);
+      return;
+    }
+    const members = getSeriesMembers(events, dateKey, evIdx);
+    if (members.length) {
+      setSeriesChoice({ dateKey, evIdx, members, edit, pending });
+      return;
+    }
+    setSelectedRange(null); setSelectedEvent({dateKey, evIdx});
+    setSelectedDate(new Date(dateKey + "T12:00:00"));
+    if (edit) openEditEvent(dateKey, evIdx);
+  };
+  const chooseScope = whole => {
+    const {dateKey, evIdx, members, edit} = seriesChoice;
+    const selection = whole ? {dateKey, evIdx, scope:"all", members} : {dateKey, evIdx, scope:"one"};
+    setSeriesChoice(null); setSelectedRange(null); setSelectedEvent(selection);
+    setSelectedDate(whole ? null : new Date(dateKey + "T12:00:00"));
+    if (edit) openEditEvent(dateKey, evIdx, selection);
+  };
   const saveEditEvent = () => {
     if (!editInfo || !editLabel) return;
     const original = events[editInfo.dateKey]?.[editInfo.evIdx];
+    if (!original) { setEditInfo(null); return; }
+    const changes = {};
+    if (editLabel !== original.label) changes.label = editLabel;
+    if (editTime !== (original.time || "")) changes.time = editTime;
+    if (editColor !== original.color) changes.color = editColor;
+    if (!Object.keys(changes).length) { setEditInfo(null); return; }
     const updated = { ...events };
     if (editInfo.members) {
+      if (editInfo.scope === "all") changes.seriesId = original.seriesId || "series-" + Date.now();
       editInfo.members.forEach(({ dateKey, evIdx }) => {
         updated[dateKey] = [...updated[dateKey]];
-        updated[dateKey][evIdx] = { ...updated[dateKey][evIdx], label:editLabel, time:editTime, color:editColor };
+        updated[dateKey][evIdx] = { ...updated[dateKey][evIdx], ...changes };
       });
     } else if (original?.rangeId) {
-      Object.keys(updated).forEach(key => { updated[key] = updated[key].map(ev => ev.rangeId === original.rangeId ? { ...ev, label:editLabel, time:editTime, color:editColor } : ev); });
+      Object.keys(updated).forEach(key => { updated[key] = updated[key].map(ev => ev.rangeId === original.rangeId ? { ...ev, ...changes } : ev); });
     } else {
       const list = [...(updated[editInfo.dateKey] || [])];
-      list[editInfo.evIdx] = { label:editLabel, time:editTime, color:editColor }; updated[editInfo.dateKey] = list;
+      const { seriesId, ...item } = original;
+      list[editInfo.evIdx] = { ...item, ...changes }; updated[editInfo.dateKey] = list;
     }
     updateEvents(updated); setEditInfo(null);
   };
@@ -875,17 +1023,21 @@ function CCCalendar() {
       <div style={{ maxWidth:1380, margin:"0 auto" }}>
 
         <div className="action-btns" style={{ display:"flex", flexWrap:"wrap", justifyContent:"center", gap:8, marginBottom:20 }}>
-          <button onClick={() => { setNewDate(selectedRange?.start || ""); setNewEndDate(selectedRange?.end || ""); setShowAddEvent(true); }} style={{ ...btnBase, background:"linear-gradient(135deg, #0984E3, #74B9FF)", color:"#fff", padding:"10px 20px", fontSize:13, boxShadow:"0 3px 10px rgba(9,132,227,0.3)" }}>+ Add Event</button>
+          <button onClick={() => { setNewDate(selectedRange?.start || selectedKey || ""); setNewEndDate(selectedRange?.end || selectedKey || ""); setShowAddEvent(true); }} style={{ ...btnBase, background:"linear-gradient(135deg, #0984E3, #74B9FF)", color:"#fff", padding:"10px 20px", fontSize:13, boxShadow:"0 3px 10px rgba(9,132,227,0.3)" }}>+ Add Event</button>
           <button onClick={() => setShowRecurring(true)} style={{ ...btnBase, background:"linear-gradient(135deg, #00B894, #55EFC4)", color:"#fff", padding:"10px 20px", fontSize:13, boxShadow:"0 3px 10px rgba(0,184,148,0.3)" }}>🔄 Recurring</button>
           <button onClick={saveChanges} style={{ ...btnBase, padding:"10px 20px", fontSize:13, background: hasUnsaved ? "linear-gradient(135deg, #E74C3C, #FF6B6B)" : "linear-gradient(135deg, #B2BEC3, #DFE6E9)", color:"#fff", boxShadow: hasUnsaved ? "0 3px 10px rgba(231,76,60,0.3)" : "none", animation: hasUnsaved ? "pulse 2s infinite" : "none" }}>
-            {saveStatus === "saving" ? "⏳ Saving..." : saveStatus === "saved" ? "✓ Synced!" : saveStatus === "error" ? "✕ Error" : hasUnsaved ? "☁️ Save to Cloud" : "☁️ Synced"}
+            {saveStatus === "saving" ? "⏳ Saving..." : saveStatus === "saved" && !hasUnsaved ? "✓ Synced!" : saveStatus === "error" ? "✕ Error" : hasUnsaved ? "☁️ Save to Cloud" : "☁️ Synced"}
           </button>
+          {selectedEvent?.scope && <button style={{...btnBase, color:"#0868B2", background:"#EAF5FF", padding:"7px 14px"}}
+            onClick={() => openEditEvent(selectedEvent.dateKey, selectedEvent.evIdx, selectedEvent)}>
+            {selectedEvent.members ? "Edit series (" + selectedEvent.members.length + " dates)" : "Edit this date only"}
+          </button>}
         </div>
-        {shortcutMessage && <div style={{ textAlign:"center", fontSize:11, fontWeight:600, color:"#636E72", margin:"-10px 0 16px" }}>{shortcutMessage}</div>}
+        {shortcutMessage && <div role="status" style={{ textAlign:"center", fontSize:12, fontWeight:700, color:"#34495E", margin:"-8px 0 14px" }}>{shortcutMessage}</div>}
 
         <div className="month-btns" style={{ display:"flex", flexWrap:"wrap", justifyContent:"center", gap:8, marginBottom:24 }}>
           {MONTHS.map((m, i) => isMonthVisible(m) && (
-            <button key={m.name} title={m.name} aria-label={m.name} onClick={() => { setActiveMonth(i); setSelectedRange(null); setSelectedDate(null); setSelectedEvent(null); }}
+            <button key={m.name} title={m.name} aria-label={m.name} onClick={() => { setActiveMonth(i); setSelectedRange(null); setSelectedDate(null); if (!selectedEvent?.members) setSelectedEvent(null); }}
               style={{ ...btnBase, padding:"10px 28px", fontSize:15,
                 background: activeMonth === i ? "linear-gradient(135deg, #FF9A56, #FF6B6B)" : "#fff",
                 color: activeMonth === i ? "#fff" : "#636E72",
@@ -904,7 +1056,7 @@ function CCCalendar() {
               const range = weekdayRange(days, i);
               const title = "Select all " + DAY_OPTIONS[(i + 6) % 7] + "s in " + current.name;
               return <button key={d} className={"weekday" + (i === 0 || i === 6 ? " weekend" : "")}
-                title={title} aria-label={title} aria-pressed={!!weeklyDates && selectedRange.start === range.start && selectedRange.end === range.end}
+                title={title} aria-label={title} aria-pressed={!!selectedRange?.weekly && selectedRange.start === range.start && selectedRange.end === range.end}
                 onClick={() => selectWeekday(range)}>{d}</button>;
             })}
             {calendarWeeks.map((week, weekIndex) => <div key={weekIndex} className="calendar-week" style={{ gridColumn:"1 / -1", position:"relative", display:"grid", gridTemplateColumns:"repeat(7, minmax(0, 1fr))", gap:4 }}>
@@ -925,8 +1077,8 @@ function CCCalendar() {
                 <div key={key} data-date={key}
                   onPointerDown={e => handleRangeStart(e, key)}
                   onPointerMove={handleRangeMove}
-                  onClick={() => { if (rangeDragged.current) { rangeDragged.current = false; return; } setSelectedEvent(null); setSelectedDate(isSel ? null : date); }}
-                  onDoubleClick={() => { setSelectedEvent(null); setNewDate(key); setNewEndDate(""); setShowAddEvent(true); }}
+                  onClick={e => handleDateClick(e, date)}
+                  onDoubleClick={e => { if (e.ctrlKey || e.metaKey) return; setSelectedEvent(null); setNewDate(key); setNewEndDate(""); setShowAddEvent(true); }}
                   onDragOver={e => handleDragOver(e, key)}
                   onDragLeave={handleDragLeave}
                   onDrop={e => handleDrop(e, key)}
@@ -943,21 +1095,21 @@ function CCCalendar() {
                   <div style={{ display:"flex", flexDirection:"column", gap:4, minWidth:0, width:"100%", marginTop:week.lanes ? week.lanes * 26 + 14 : 0 }}>
                     {evs.map((ev, i) => week.hidden.has(key + ":" + i) ? null : (
                       <div key={i} className="event-chip"
-                        role="button" tabIndex={0} aria-pressed={selectedEvent?.dateKey===key && selectedEvent.evIdx===i}
+                        role="button" tabIndex={0} aria-pressed={isEventSelected(key, i)}
                         draggable={!resizeDrag && !isPast && !ev.rangeId}
                         onPointerDown={e => e.stopPropagation()}
-                        onClick={e => { e.stopPropagation(); setSelectedRange(null); setSelectedEvent({ dateKey:key, evIdx:i }); setSelectedDate(date); }}
-                        onKeyDown={e => { if (e.key==="Enter" || e.key===" ") { e.preventDefault(); setSelectedRange(null); setSelectedEvent({ dateKey:key, evIdx:i }); setSelectedDate(date); } }}
+                        onClick={e => { e.stopPropagation(); if (e.ctrlKey || e.metaKey) handleDateClick(e, date); else if (e.detail < 2) selectEvent(key, i, false, true); }}
+                        onKeyDown={e => { if (e.key==="Enter" || e.key===" ") { e.preventDefault(); selectEvent(key, i, e.key==="Enter" && isEventSelected(key, i)); } }}
                         onDragStart={e => { e.stopPropagation(); handleDragStart(e, key, i); }}
                         onDragEnd={handleDragEnd}
-                        onDoubleClick={e => { e.stopPropagation(); openEditEvent(key, i); }}
+                        onDoubleClick={e => { e.stopPropagation(); if (!e.ctrlKey && !e.metaKey) selectEvent(key, i, true); }}
                         style={{
                           fontSize:9, fontWeight:700, background: isPast ? "#DEDEDE" : ev.color, color: isPast ? "#424242" : "#fff",
                           borderRadius:4, padding:"3px 4px", textAlign:"center", lineHeight:1.2,
                           textShadow: isPast ? "none" : "0 1px 2px rgba(0,0,0,0.15)",
                           cursor: isPast || ev.rangeId ? "pointer" : "grab",
                           opacity: dragInfo && dragInfo.dateKey===key && dragInfo.evIdx===i ? 0.4 : 1,
-                          outline: selectedEvent?.dateKey===key && selectedEvent.evIdx===i ? "3px solid #2D3436" : "none", outlineOffset:1,
+                          outline: isEventSelected(key, i) ? "3px solid #2D3436" : "none", outlineOffset:1,
                           overflow:"hidden", minWidth:0, maxWidth:"100%", boxSizing:"border-box",
                         }}>
                         {ev.time && <div style={{ fontSize:8, fontWeight:800, opacity:0.85, marginBottom:1 }}>{ev.time}</div>}
@@ -977,7 +1129,7 @@ function CCCalendar() {
                 const selected = segment.members.some(member => selectedEvent?.dateKey === member.dateKey && selectedEvent.evIdx === member.evIdx);
                 const caption = segment.event.label + " · " + first.dateKey + " to " + last.dateKey;
                 const select = () => { setSelectedRange(null); setSelectedEvent(first); setSelectedDate(new Date(first.dateKey + "T12:00:00")); };
-                const edit = () => { openEditEvent(first.dateKey, first.evIdx); setEditInfo({ ...first, members:segment.members }); };
+                const edit = () => openEditEvent(first.dateKey, first.evIdx, {members:segment.members});
                 return <button key={index} className="multi-day-event" title={caption} aria-label={caption} aria-pressed={selected}
                   onPointerDown={e => e.stopPropagation()} onClick={select} onDoubleClick={edit}
                   onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); select(); edit(); } }}
@@ -997,9 +1149,9 @@ function CCCalendar() {
       {/* ADD EVENT */}
       {showAddEvent && <Modal title="Add Event" onClose={() => { setShowAddEvent(false); setNewEndDate(""); }}>
         <div style={{marginBottom:14}}><label style={labelStyle}>Event Name</label><input style={inputStyle} value={newLabel} onChange={e => setNewLabel(e.target.value)} placeholder="e.g. Swimming Class" /></div>
-        {weeklyDates ? <div style={{marginBottom:14}}>
-          <div style={labelStyle}>{weeklyDates.length} selected dates · {current.name}</div>
-          <div style={{display:"flex", flexWrap:"wrap", gap:6}}>{weeklyDates.map(key =>
+        {individualDates ? <div style={{marginBottom:14}}>
+          <div style={labelStyle}>{individualDates.length} selected dates · {current.name}</div>
+          <div style={{display:"flex", flexWrap:"wrap", gap:6}}>{individualDates.map(key =>
             <span key={key} style={{background:"#DFF1FF", color:"#0868B2", fontSize:13, fontWeight:700, padding:"5px 9px", borderRadius:8}}>
               {new Date(key+"T12:00:00").toLocaleDateString("en-GB", {weekday:"short",day:"numeric",month:"short"})}
             </span>)}</div>
@@ -1045,9 +1197,31 @@ function CCCalendar() {
         ))}
       </Modal>}
 
+      {seriesChoice && !seriesChoice.pending && <Modal title={seriesChoice.edit ? "Edit repeating event" : "Select repeating event"} onClose={() => setSeriesChoice(null)}>
+        <p style={{fontSize:16, fontWeight:800, color:"#2D3436", marginBottom:16, overflowWrap:"anywhere"}}>
+          {[events[seriesChoice.dateKey][seriesChoice.evIdx].label, events[seriesChoice.dateKey][seriesChoice.evIdx].time].filter(Boolean).join(" · ")}
+        </p>
+        <div style={{display:"grid", gap:10}}>
+          <button autoFocus onClick={() => chooseScope(false)}
+            style={{...btnBase, textAlign:"left", padding:"12px 16px", fontSize:15, background:"#EAF5FF", color:"#0868B2"}}>
+            This date only
+            <span style={{display:"block", marginTop:3, fontSize:13, color:"#38566B"}}>{displayDate(seriesChoice.dateKey)}</span>
+          </button>
+          <button onClick={() => chooseScope(true)}
+            style={{...btnBase, textAlign:"left", padding:"12px 16px", fontSize:15, background:"#E1F7F0", color:"#08735D"}}>
+            Whole series · {seriesChoice.members.length} dates
+            <span style={{display:"block", marginTop:3, fontSize:13, color:"#33594F"}}>
+              {displayDate(seriesChoice.members[0].dateKey)} – {displayDate(seriesChoice.members[seriesChoice.members.length-1].dateKey)}
+            </span>
+          </button>
+        </div>
+      </Modal>}
+
       {/* EDIT EVENT */}
-      {editInfo && <Modal title={editInfo.members ? "Edit Multi-day Event" : "Edit Event"} onClose={() => setEditInfo(null)}>
-        {editInfo.members && <p style={{ fontSize:12, color:"#636E72", marginBottom:12 }}>Changes apply to all {editInfo.members.length} days in this span.</p>}
+      {editInfo && <Modal title={editInfo.scope === "all" ? "Edit series" : editInfo.members ? "Edit Multi-day Event" : "Edit Event"} onClose={() => setEditInfo(null)}>
+        {editInfo.scope === "all" ? <p style={{ fontSize:13, color:"#34495E", marginBottom:12 }}>Changes apply to all {editInfo.members.length} dates in this series.</p>
+          : editInfo.members ? <p style={{ fontSize:12, color:"#636E72", marginBottom:12 }}>Changes apply to all {editInfo.members.length} days in this span.</p>
+          : <p style={{fontSize:13, color:"#34495E", marginBottom:12}}>{displayDate(editInfo.dateKey)}</p>}
         <div style={{marginBottom:14}}><label style={labelStyle}>Event Name</label><input style={inputStyle} value={editLabel} onChange={e => setEditLabel(e.target.value)} /></div>
         <div style={{marginBottom:14}}><label style={labelStyle}>Time (optional)</label><input style={inputStyle} value={editTime} onChange={e => setEditTime(e.target.value)} /></div>
         <div style={{marginBottom:20}}><label style={labelStyle}>Color</label><div style={{display:"flex",flexWrap:"wrap",gap:8}}>
@@ -1055,7 +1229,7 @@ function CCCalendar() {
         </div></div>
         <div style={{display:"flex",gap:10}}>
           <button onClick={saveEditEvent} style={{ ...btnBase, flex:1, padding:"12px", fontSize:14, background:"linear-gradient(135deg, #0984E3, #74B9FF)", color:"#fff" }}>Save</button>
-          <button onClick={deleteEditEvent} style={{ ...btnBase, flex:1, padding:"12px", fontSize:14, background:"linear-gradient(135deg, #E74C3C, #FF7675)", color:"#fff" }}>Delete</button>
+          <button onClick={deleteEditEvent} style={{ ...btnBase, flex:1, padding:"12px", fontSize:14, background:"linear-gradient(135deg, #E74C3C, #FF7675)", color:"#fff" }}>{editInfo.scope === "all" ? "Delete series" : "Delete"}</button>
         </div>
       </Modal>}
 
