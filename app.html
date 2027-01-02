@@ -612,19 +612,26 @@ function parseTextToEvents(text, today = new Date()) {
   return results;
 }
 
-// Only listen while a touch or pen is down. Leave ordinary scrolling to the browser.
+// Prefer the native touch stream when a browser sends both pointerdown and touchstart.
 function watchEventHold(e, open) {
-  if (!e.isPrimary || e.button !== 0 || !["touch", "pen"].includes(e.pointerType)) return;
-  const { currentTarget:chip, pointerId, clientX, clientY } = e;
+  const touch = e.touches?.[0];
+  const direct = !!touch || e.pointerType === "touch" || e.pointerType === "pen";
+  if (e.touches ? e.touches.length !== 1 : e.isPrimary === false || e.button !== 0) return;
+  if (!direct && !window.matchMedia?.("(max-width: 1050px), (any-pointer: coarse)").matches) return;
+  const { currentTarget:chip, pointerId } = e;
+  const { clientX, clientY } = touch || e;
   const controller = new AbortController();
   const listen = (type, fn) => window.addEventListener(type, fn, {capture:true, signal:controller.signal});
-  const wasDraggable = chip.draggable;
+  const wasDraggable = direct && chip.draggable;
   if (wasDraggable) chip.draggable = false;
   let opened = false;
-  let timer = setTimeout(() => {
+  const show = () => {
+    if (opened) return;
+    clearTimeout(timer);
     opened = true;
     open();
-  }, 500);
+  };
+  let timer = setTimeout(show, 400);
   const cancel = () => {
     if (controller.signal.aborted) return;
     clearTimeout(timer);
@@ -632,21 +639,40 @@ function watchEventHold(e, open) {
     if (wasDraggable) chip.draggable = true;
   };
   listen("pointerdown", cancel);
+  listen("touchstart", cancel);
   listen("blur", p => { if (p.target === window) cancel(); });
   listen("scroll", () => { if (!opened) cancel(); });
-  listen("pointermove", p => {
-    if (!opened && p.pointerId === pointerId && Math.hypot(p.clientX-clientX, p.clientY-clientY) > 10) cancel();
+  listen("dragstart", p => {
+    if (!direct || !chip.contains(p.target)) return cancel();
+    p.preventDefault();
+    p.stopPropagation();
   });
-  listen("pointercancel", p => { if (p.pointerId === pointerId) cancel(); });
-  listen("lostpointercapture", p => { if (!opened && p.pointerId === pointerId) cancel(); });
-  listen("contextmenu", p => { if (chip.contains(p.target)) p.preventDefault(); });
-  // The release can synthesize a click on the event or on the new dialog.
-  // A new pointerdown always clears this guard before a deliberate tap.
-  listen("pointerup", p => {
-    if (p.pointerId !== pointerId) return;
+  listen("contextmenu", p => {
+    if (!direct || !chip.contains(p.target)) return;
+    p.preventDefault();
+    show();
+  });
+  const move = p => {
+    if (!opened && Math.hypot(p.clientX-clientX, p.clientY-clientY) > 10) cancel();
+  };
+  const release = () => {
     if (opened) timer = setTimeout(cancel, 600);
     else cancel();
-  });
+  };
+  if (touch) {
+    listen("touchmove", p => move(p.touches[0]));
+    listen("touchend", p => {
+      if (opened) p.preventDefault();
+      release();
+    });
+    listen("touchcancel", release);
+  } else {
+    listen("pointermove", p => { if (p.pointerId === pointerId) move(p); });
+    listen("pointerup", p => { if (p.pointerId === pointerId) release(); });
+    listen("pointercancel", p => { if (p.pointerId === pointerId) release(); });
+    listen("lostpointercapture", p => { if (!opened && p.pointerId === pointerId) cancel(); });
+  }
+  // A release click can land on the new dialog. A fresh press clears this guard.
   listen("click", p => {
     if (!opened || !p.detail) return;
     p.preventDefault();
@@ -799,10 +825,16 @@ function CCCalendar() {
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
   }, [eventDetails]);
-  const pressEvent = (e, dateKey, evIdx, members) => {
-    e.stopPropagation();
-    if (modalOpen || resizeDrag || dragInfo || rangeDrag) return;
-    cancelHold.current = watchEventHold(e, () => setEventDetails({dateKey, evIdx, members}));
+  const eventPressHandlers = (dateKey, evIdx, members) => {
+    const start = e => {
+      if (modalOpen || dragInfo || rangeDrag || (resizeDrag && !e.touches)) return;
+      cancelHold.current = watchEventHold(e, () => {
+        setResizeDrag(null);
+        setEventDetails({dateKey, evIdx, members});
+      });
+    };
+    // Capture first so a stationary press on either resize handle works too.
+    return {onPointerDownCapture:start, onTouchStartCapture:start, onPointerDown:e => e.stopPropagation()};
   };
   const selectedKey = selectedDate ? getKey(selectedDate) : null;
   const activeRange = resizeDrag?.preview || rangeDrag || selectedRange;
@@ -910,6 +942,7 @@ function CCCalendar() {
   const resizeEdge = (members, edge) => {
     const first = members[0].dateKey, last = members[members.length - 1].dateKey;
     if (selectedEvent?.members && isEventSelected(first, members[0].evIdx)) return null;
+    const moved = e => Math.hypot(e.clientX - resizeDrag.x, e.clientY - resizeDrag.y) > 10;
     const preview = key => {
       if (!key || (edge === "start" ? key > last : key < first)) return null;
       return edge === "start" ? { start:key, end:last } : { start:first, end:key };
@@ -921,11 +954,11 @@ function CCCalendar() {
         e.preventDefault();
         e.currentTarget.setPointerCapture(e.pointerId);
         setSelectedRange(null); setSelectedDate(null);
-        setResizeDrag({ pointerId:e.pointerId, events, preview:{start:first, end:last} });
+        setResizeDrag({ pointerId:e.pointerId, x:e.clientX, y:e.clientY, events, preview:{start:first, end:last} });
       }}
       onPointerMove={e => {
         if (resizeDrag?.pointerId !== e.pointerId) return;
-        const next = preview(dateUnderPointer(e));
+        const next = moved(e) ? preview(dateUnderPointer(e)) : {start:first, end:last};
         if (next?.start !== resizeDrag.preview?.start || next?.end !== resizeDrag.preview?.end)
           setResizeDrag({ ...resizeDrag, preview:next });
       }}
@@ -933,7 +966,7 @@ function CCCalendar() {
         if (resizeDrag?.pointerId !== e.pointerId) return;
         e.stopPropagation();
         setResizeDrag(null);
-        if (resizeDrag.events !== events) return;
+        if (resizeDrag.events !== events || !moved(e)) return;
         const updated = resizeEventDates(events, members, edge, dateUnderPointer(e), getDateKeysBetween);
         if (updated !== events) { setSelectedEvent(null); updateEvents(updated); }
       }}
@@ -1176,7 +1209,7 @@ function CCCalendar() {
                       <div key={i} className="event-chip"
                         role="button" tabIndex={0} aria-pressed={isEventSelected(key, i)}
                         draggable={!resizeDrag && !isPast && !ev.rangeId}
-                        onPointerDown={e => pressEvent(e, key, i)}
+                        {...eventPressHandlers(key, i)}
                         onClick={e => { e.stopPropagation(); if (e.ctrlKey || e.metaKey) handleDateClick(e, date); else if (e.detail < 2) selectEvent(key, i, false, true); }}
                         onKeyDown={e => { if (e.key==="Enter" || e.key===" ") { e.preventDefault(); selectEvent(key, i, e.key==="Enter" && isEventSelected(key, i)); } }}
                         onDragStart={e => { e.stopPropagation(); handleDragStart(e, key, i); }}
@@ -1210,7 +1243,7 @@ function CCCalendar() {
                 const select = () => { setSelectedRange(null); setSelectedEvent(first); setSelectedDate(new Date(first.dateKey + "T12:00:00")); };
                 const edit = () => openEditEvent(first.dateKey, first.evIdx, {members:segment.members});
                 return <button key={index} className="multi-day-event" title={caption} aria-label={caption} aria-pressed={selected}
-                  onPointerDown={e => pressEvent(e, first.dateKey, first.evIdx, segment.members)} onClick={select} onDoubleClick={edit}
+                  {...eventPressHandlers(first.dateKey, first.evIdx, segment.members)} onClick={select} onDoubleClick={edit}
                   onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); select(); edit(); } }}
                   style={{ gridColumn:(segment.start + 1) + " / " + (segment.end + 2), gridRow:segment.lane + 1, pointerEvents:"auto", border:0, borderRadius:5, padding:"3px 6px", minWidth:0, overflow:"hidden", whiteSpace:"nowrap", textOverflow:"ellipsis", background:isPast ? "#DEDEDE" : segment.event.color, color:isPast ? "#424242" : "#fff", fontFamily:"inherit", fontSize:10, fontWeight:800, cursor:"pointer", outline:selected ? "2px solid #2D3436" : "none" }}>
                   {segment.visible[0].dateKey !== first.dateKey ? "‹ " : resizeEdge(segment.members, "start")}{segment.event.label}{segment.event.time ? " · " + segment.event.time : ""}{segment.visible[segment.visible.length - 1].dateKey !== last.dateKey ? " ›" : resizeEdge(segment.members, "end")}
