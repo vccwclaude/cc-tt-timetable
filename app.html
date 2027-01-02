@@ -25,7 +25,12 @@
   .weekday:hover, .weekday:focus-visible { background:#EAF5FF; }
   .weekday[aria-pressed="true"] { background:#DFF1FF; color:#0868B2; box-shadow:inset 0 0 0 1px #0984E3; }
   .date-number { touch-action:none; }
-  .event-chip, .multi-day-event { position:relative; user-select:none; }
+  .event-chip, .multi-day-event { position:relative; user-select:none; -webkit-user-select:none; -webkit-touch-callout:none; touch-action:manipulation; }
+  .event-details { color:#34495E; font-size:15px; line-height:1.5; overflow-wrap:anywhere; }
+  .event-details h4 { color:#2D3436; font-size:20px; line-height:1.3; padding-left:12px; border-left:5px solid; margin-bottom:14px; }
+  .event-details p + p { margin-top:5px; }
+  .event-details button { width:100%; margin-top:20px; min-height:46px; background:#087AC6; color:white; font-size:15px; }
+  [aria-label="Event details"] button[aria-label="Close"] { min-width:44px; min-height:44px; }
   .resize-edge { position:absolute; top:0; bottom:0; width:min(12px, 23%); cursor:ew-resize; touch-action:none; display:grid; place-items:center; }
   .resize-edge.start { left:0; }
   .resize-edge.end { right:0; }
@@ -607,6 +612,66 @@ function parseTextToEvents(text, today = new Date()) {
   return results;
 }
 
+// Only listen while a touch or pen is down. Leave ordinary scrolling to the browser.
+function watchEventHold(e, open) {
+  if (!e.isPrimary || e.button !== 0 || !["touch", "pen"].includes(e.pointerType)) return;
+  const { currentTarget:chip, pointerId, clientX, clientY } = e;
+  const controller = new AbortController();
+  const listen = (type, fn) => window.addEventListener(type, fn, {capture:true, signal:controller.signal});
+  const wasDraggable = chip.draggable;
+  if (wasDraggable) chip.draggable = false;
+  let opened = false;
+  let timer = setTimeout(() => {
+    opened = true;
+    open();
+  }, 500);
+  const cancel = () => {
+    if (controller.signal.aborted) return;
+    clearTimeout(timer);
+    controller.abort();
+    if (wasDraggable) chip.draggable = true;
+  };
+  listen("pointerdown", cancel);
+  listen("blur", p => { if (p.target === window) cancel(); });
+  listen("scroll", () => { if (!opened) cancel(); });
+  listen("pointermove", p => {
+    if (!opened && p.pointerId === pointerId && Math.hypot(p.clientX-clientX, p.clientY-clientY) > 10) cancel();
+  });
+  listen("pointercancel", p => { if (p.pointerId === pointerId) cancel(); });
+  listen("lostpointercapture", p => { if (!opened && p.pointerId === pointerId) cancel(); });
+  listen("contextmenu", p => { if (chip.contains(p.target)) p.preventDefault(); });
+  // The release can synthesize a click on the event or on the new dialog.
+  // A new pointerdown always clears this guard before a deliberate tap.
+  listen("pointerup", p => {
+    if (p.pointerId !== pointerId) return;
+    if (opened) timer = setTimeout(cancel, 600);
+    else cancel();
+  });
+  listen("click", p => {
+    if (!opened || !p.detail) return;
+    p.preventDefault();
+    p.stopPropagation();
+    cancel();
+  });
+  return cancel;
+}
+
+function EventDetails({ info, events, onClose, onEdit }) {
+  const {dateKey, evIdx, members} = info;
+  const event = events[dateKey]?.[evIdx];
+  if (!event) return null;
+  const seriesCount = members ? 0 : getSeriesMembers(events, dateKey, evIdx).length;
+  return <Modal title="Event details" onClose={onClose}>
+    <div className="event-details">
+      <h4 style={{borderLeftColor:event.color}}>{event.label}</h4>
+      <p>{displayDate(dateKey)}{members && " – " + displayDate(members[members.length - 1].dateKey)}</p>
+      {event.time && <p>{event.time}</p>}
+      {seriesCount > 1 && <p style={{fontSize:13, color:"#526573"}}>Part of a series · {seriesCount} dates</p>}
+      <button style={btnBase} onClick={onEdit}>Edit event</button>
+    </div>
+  </Modal>;
+}
+
 function CCCalendar() {
   const [activeMonth, setActiveMonth] = useState(() => {
     const firstVisible = MONTHS.findIndex(m => !isMonthFullyPast(m));
@@ -630,6 +695,8 @@ function CCCalendar() {
   const [shortcutMessage, setShortcutMessage] = useState("");
   const [dragInfo, setDragInfo] = useState(null);
   const [dropTarget, setDropTarget] = useState(null);
+  const [eventDetails, setEventDetails] = useState(null);
+  const cancelHold = useRef(null);
   const [editInfo, setEditInfo] = useState(null);
   const [editLabel, setEditLabel] = useState("");
   const [editTime, setEditTime] = useState("");
@@ -668,7 +735,7 @@ function CCCalendar() {
       pendingSave.current = null;
       undoStack.current = [];
       setEvents(data); setSavedEvents(data);
-      setSelectedEvent(null); setSeriesChoice(null); setEditInfo(null);
+      setSelectedEvent(null); setSeriesChoice(null); setEditInfo(null); setEventDetails(null);
       setDragInfo(null); setResizeDrag(null); setDropTarget(null);
       setLoadStatus("loaded"); setSaveStatus(""); setShortcutMessage("");
     }, () => setLoadStatus("error"));
@@ -724,7 +791,19 @@ function CCCalendar() {
   const current = MONTHS[activeMonth];
   const days = getCalendarDays(current.year, current.month);
   const calendarWeeks = buildCalendarWeeks(days, events);
-  const modalOpen = !!(showAddEvent || showRecurring || showLabels || showPaste || editInfo || seriesChoice);
+  const modalOpen = !!(showAddEvent || showRecurring || showLabels || showPaste || editInfo || seriesChoice || eventDetails);
+  useEffect(() => () => cancelHold.current?.(), [events, activeMonth]);
+  useEffect(() => {
+    if (!eventDetails) return;
+    const escape = e => { if (e.key === "Escape") setEventDetails(null); };
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, [eventDetails]);
+  const pressEvent = (e, dateKey, evIdx, members) => {
+    e.stopPropagation();
+    if (modalOpen || resizeDrag || dragInfo || rangeDrag) return;
+    cancelHold.current = watchEventHold(e, () => setEventDetails({dateKey, evIdx, members}));
+  };
   const selectedKey = selectedDate ? getKey(selectedDate) : null;
   const activeRange = resizeDrag?.preview || rangeDrag || selectedRange;
   const highlightedDates = rangeDateKeys(activeRange);
@@ -1097,7 +1176,7 @@ function CCCalendar() {
                       <div key={i} className="event-chip"
                         role="button" tabIndex={0} aria-pressed={isEventSelected(key, i)}
                         draggable={!resizeDrag && !isPast && !ev.rangeId}
-                        onPointerDown={e => e.stopPropagation()}
+                        onPointerDown={e => pressEvent(e, key, i)}
                         onClick={e => { e.stopPropagation(); if (e.ctrlKey || e.metaKey) handleDateClick(e, date); else if (e.detail < 2) selectEvent(key, i, false, true); }}
                         onKeyDown={e => { if (e.key==="Enter" || e.key===" ") { e.preventDefault(); selectEvent(key, i, e.key==="Enter" && isEventSelected(key, i)); } }}
                         onDragStart={e => { e.stopPropagation(); handleDragStart(e, key, i); }}
@@ -1131,7 +1210,7 @@ function CCCalendar() {
                 const select = () => { setSelectedRange(null); setSelectedEvent(first); setSelectedDate(new Date(first.dateKey + "T12:00:00")); };
                 const edit = () => openEditEvent(first.dateKey, first.evIdx, {members:segment.members});
                 return <button key={index} className="multi-day-event" title={caption} aria-label={caption} aria-pressed={selected}
-                  onPointerDown={e => e.stopPropagation()} onClick={select} onDoubleClick={edit}
+                  onPointerDown={e => pressEvent(e, first.dateKey, first.evIdx, segment.members)} onClick={select} onDoubleClick={edit}
                   onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); select(); edit(); } }}
                   style={{ gridColumn:(segment.start + 1) + " / " + (segment.end + 2), gridRow:segment.lane + 1, pointerEvents:"auto", border:0, borderRadius:5, padding:"3px 6px", minWidth:0, overflow:"hidden", whiteSpace:"nowrap", textOverflow:"ellipsis", background:isPast ? "#DEDEDE" : segment.event.color, color:isPast ? "#424242" : "#fff", fontFamily:"inherit", fontSize:10, fontWeight:800, cursor:"pointer", outline:selected ? "2px solid #2D3436" : "none" }}>
                   {segment.visible[0].dateKey !== first.dateKey ? "‹ " : resizeEdge(segment.members, "start")}{segment.event.label}{segment.event.time ? " · " + segment.event.time : ""}{segment.visible[segment.visible.length - 1].dateKey !== last.dateKey ? " ›" : resizeEdge(segment.members, "end")}
@@ -1196,6 +1275,14 @@ function CCCalendar() {
           </div>
         ))}
       </Modal>}
+
+      {eventDetails && <EventDetails info={eventDetails} events={events} onClose={() => setEventDetails(null)}
+        onEdit={() => {
+          const {dateKey, evIdx, members} = eventDetails;
+          setEventDetails(null);
+          if (members) openEditEvent(dateKey, evIdx, {members});
+          else selectEvent(dateKey, evIdx, true);
+        }} />}
 
       {seriesChoice && !seriesChoice.pending && <Modal title={seriesChoice.edit ? "Edit repeating event" : "Select repeating event"} onClose={() => setSeriesChoice(null)}>
         <p style={{fontSize:16, fontWeight:800, color:"#2D3436", marginBottom:16, overflowWrap:"anywhere"}}>
